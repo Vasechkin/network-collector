@@ -1,0 +1,13 @@
+name: Repository safety
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  block-real-network-configs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject real configuration and collected evidence
+        run: python3 tools/check_repository_safety.py

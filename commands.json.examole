@@ -1,0 +1,36 @@
+{
+  "common": [
+    {"name": "version", "command": "show version", "level": "core"},
+    {"name": "clock", "command": "show clock", "level": "core"},
+    {"name": "running_config", "command": "show running-config", "level": "full"}
+  ],
+  "profiles": {
+    "qtech": [
+      {"name": "lldp_neighbors", "command": "show lldp neighbors", "level": "core"},
+      {"name": "lldp_neighbors_detail", "command": "show lldp neighbors detail", "level": "core"},
+      {"name": "interfaces_status", "command": "show interfaces status", "level": "core"},
+      {"name": "interfaces_description", "command": "show interfaces description", "level": "core"},
+      {"name": "interfaces_detail", "command": "show interfaces", "level": "full"},
+      {"name": "interfaces_counters", "command": "show interfaces counters", "level": "full"},
+      {"name": "interfaces_counters_errors", "command": "show interfaces counters errors", "level": "core", "optional": true},
+      {"name": "interfaces_transceiver", "command": "show interfaces transceiver", "level": "full", "optional": true},
+      {"name": "port_channel_summary", "command": "show port-channel summary", "level": "core"},
+      {"name": "port_channel_detail", "command": "show port-channel", "level": "full", "optional": true},
+      {"name": "lacp", "command": "show lacp", "level": "core", "optional": true},
+      {"name": "lacp_neighbor", "command": "show lacp neighbor", "level": "core", "optional": true},
+      {"name": "vpc", "command": "show vpc", "level": "core", "optional": true},
+      {"name": "vpc_brief", "command": "show vpc brief", "level": "core", "optional": true},
+      {"name": "vpc_consistency", "command": "show vpc consistency-parameters", "level": "core", "optional": true},
+      {"name": "mlag", "command": "show mlag", "level": "core", "optional": true},
+      {"name": "stack", "command": "show stack", "level": "core", "optional": true},
+      {"name": "switch_members", "command": "show switch", "level": "core", "optional": true},
+      {"name": "spanning_tree", "command": "show spanning-tree", "level": "core"},
+      {"name": "vlan", "command": "show vlan", "level": "core"},
+      {"name": "ip_interface_brief", "command": "show ip interface brief", "level": "core"},
+      {"name": "ip_route", "command": "show ip route", "level": "core"},
+      {"name": "arp", "command": "show arp", "level": "full"},
+      {"name": "mac_address_table", "command": "show mac address-table", "level": "full"},
+      {"name": "inventory", "command": "show inventory", "level": "full", "optional": true}
+    ]
+  }
+}

@@ -1,0 +1,5 @@
+site,host,profile,enabled
+SITE-A,core-switch-01.example.net,qtech,true
+SITE-A,core-switch-02.example.net,qtech,true
+SITE-A,access-switch-01.example.net,qtech,true
+SITE-B,edge-switch-01.example.net,qtech,true
