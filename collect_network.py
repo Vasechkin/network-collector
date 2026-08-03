@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Read-only network inventory collector over Teleport (tsh).
 
-The script opens non-interactive SSH exec sessions through the Teleport proxy,
-runs a configurable set of show commands, and stores raw evidence per device.
-It uses only the Python standard library and never changes device configuration.
+The script resolves visible device hostnames to Teleport resource UUIDs, opens
+one interactive PTY session per device, runs show commands, and stores raw
+evidence. It uses only the Python standard library and never enters config mode.
 """
 
 from __future__ import annotations
@@ -12,19 +12,25 @@ import argparse
 import concurrent.futures
 import csv
 import datetime as dt
+import errno
+import fcntl
 import hashlib
 import json
 import os
 import platform
+import pty
 import re
+import select
 import shutil
+import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -32,9 +38,14 @@ PRINT_LOCK = threading.Lock()
 SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
 PLACEHOLDER = re.compile(r"(^<.*>$|CHANGE_ME|EXAMPLE|\$\{?[A-Z0-9_]+\}?)", re.I)
 CLI_ERROR = re.compile(
-    r"(^|\n)\s*(%\s*)?(invalid input|invalid command|unknown command|incomplete command|ambiguous command|error\s*:)",
+    r"(^|\n)\s*(%\s*)?(invalid input|invalid command|unknown command|unrecognized command|incomplete command|ambiguous command|error\s*:)",
     re.I,
 )
+ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+PROMPT = re.compile(r"(?m)^([^\r\n]*[A-Za-z0-9_.()/:\-][>#])\s*$")
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+LLDP_PORT = re.compile(r"(?mi)^\s*((?:gi|te|twe|hu)\d+/\d+/\d+|oob)\s+")
+PORT_CHANNEL = re.compile(r"(?mi)^\s*(po\d+)\s+")
 
 
 @dataclass(frozen=True)
@@ -44,6 +55,7 @@ class Site:
     teleport_user: str
     device_login: str
     cluster: str = ""
+    insecure: bool = False
 
 
 @dataclass(frozen=True)
@@ -52,6 +64,7 @@ class Device:
     host: str
     profile: str
     enabled: bool
+    teleport_resource: str = ""
 
 
 def eprint(message: str) -> None:
@@ -83,6 +96,7 @@ def load_sites(path: Path) -> dict[str, Site]:
                 teleport_user=expand(row.get("teleport_user", "")),
                 device_login=expand(row.get("device_login", "")),
                 cluster=expand(row.get("cluster", "")),
+                insecure=is_true(row.get("insecure", "false")),
             )
             result[site.name] = site
     return result
@@ -100,6 +114,7 @@ def load_devices(path: Path) -> list[Device]:
                     host=row["host"].strip(),
                     profile=(row.get("profile") or "qtech").strip(),
                     enabled=is_true(row.get("enabled", "true")),
+                    teleport_resource=(row.get("teleport_resource") or "").strip(),
                 )
             )
     return result
@@ -115,8 +130,15 @@ def load_commands(path: Path, profile: str, level: str) -> list[dict[str, Any]]:
     return [item for item in selected if item.get("level", "core") in allowed_levels]
 
 
+def load_session_init(path: Path, profile: str) -> list[str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return list(data.get("session_init", {}).get(profile, []))
+
+
 def tsh_prefix(site: Site) -> list[str]:
     args = ["tsh"]
+    if site.insecure:
+        args.append("--insecure")
     if site.proxy:
         args.append(f"--proxy={site.proxy}")
     if site.teleport_user:
@@ -124,11 +146,11 @@ def tsh_prefix(site: Site) -> list[str]:
     return args
 
 
-def ssh_command(site: Site, host: str, command: str) -> list[str]:
-    args = tsh_prefix(site) + ["ssh", "--no-relogin", "-o", "ConnectTimeout=15"]
+def interactive_ssh_command(site: Site, target: str) -> list[str]:
+    args = tsh_prefix(site) + ["ssh", "--tty", "--no-relogin"]
     if site.cluster:
         args.append(f"--cluster={site.cluster}")
-    args.extend([f"{site.device_login}@{host}", command])
+    args.append(f"{site.device_login}@{target}")
     return args
 
 
@@ -153,9 +175,174 @@ def run_process(args: list[str], timeout: int) -> tuple[int, str, str, float, bo
         return 124, stdout, stderr + "\nCOMMAND TIMEOUT\n", time.monotonic() - started, True
 
 
+def clean_terminal(text: str) -> str:
+    return ANSI_ESCAPE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def node_resources(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if isinstance(payload, dict):
+        for key in ("items", "resources", "nodes"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
+        return [payload]
+    return []
+
+
+def node_identity(node: dict[str, Any]) -> tuple[str, set[str]]:
+    metadata = node.get("metadata") if isinstance(node.get("metadata"), dict) else {}
+    spec = node.get("spec") if isinstance(node.get("spec"), dict) else {}
+    labels = metadata.get("labels") if isinstance(metadata.get("labels"), dict) else {}
+    target = str(metadata.get("name") or node.get("name") or spec.get("hostname") or "").strip()
+    candidates = {
+        str(value).strip().casefold()
+        for value in (
+            target,
+            node.get("hostname"),
+            spec.get("hostname"),
+            spec.get("addr"),
+            *labels.values(),
+        )
+        if value is not None and str(value).strip()
+    }
+    return target, candidates
+
+
+def discover_targets(site: Site, devices: list[Device]) -> dict[str, str]:
+    args = tsh_prefix(site) + ["ls", "--format=json"]
+    if site.cluster:
+        args.append(f"--cluster={site.cluster}")
+    code, stdout, stderr, _, _ = run_process(args, 30)
+    if code != 0:
+        raise RuntimeError(f"Unable to list Teleport nodes for {site.name}: {stderr or stdout}")
+    try:
+        nodes = node_resources(json.loads(stdout))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid tsh ls JSON for {site.name}: {exc}") from exc
+
+    indexed = [(node_identity(node), node) for node in nodes]
+    resolved: dict[str, str] = {}
+    for device in devices:
+        resource_name = device.teleport_resource or device.host
+        wanted = resource_name.casefold()
+        matches = [identity[0] for identity, _ in indexed if wanted in identity[1] and identity[0]]
+        unique = sorted(set(matches))
+        if len(unique) == 1:
+            resolved[device.host] = unique[0]
+        elif len(unique) > 1:
+            raise RuntimeError(
+                f"Multiple Teleport resources match {device.host} "
+                f"(lookup: {resource_name}): {', '.join(unique)}"
+            )
+        else:
+            raise RuntimeError(
+                f"No Teleport resource matches {device.host} "
+                f"(lookup: {resource_name}) on {site.proxy}"
+            )
+    return resolved
+
+
+def read_pty(
+    master_fd: int,
+    process: subprocess.Popen[bytes],
+    timeout: int,
+    prompt: Optional[str] = None,
+) -> tuple[str, Optional[str], bool]:
+    deadline = time.monotonic() + timeout
+    chunks: list[bytes] = []
+    found_prompt: Optional[str] = None
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([master_fd], [], [], 0.25)
+        if ready:
+            try:
+                chunk = os.read(master_fd, 65536)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            chunks.append(chunk)
+            text = clean_terminal(b"".join(chunks).decode(errors="replace"))
+            if prompt:
+                if re.search(re.escape(prompt) + r"\s*$", text):
+                    return text, prompt, False
+            else:
+                match = PROMPT.search(text)
+                if match:
+                    found_prompt = match.group(1).strip()
+                    return text, found_prompt, False
+        elif process.poll() is not None:
+            break
+    text = clean_terminal(b"".join(chunks).decode(errors="replace"))
+    return text, found_prompt, True
+
+
+def send_line(master_fd: int, value: str) -> None:
+    os.write(master_fd, (value + "\r").encode())
+
+
+def expanded_commands(kind: str, output: str) -> list[str]:
+    if kind == "lldp_interfaces":
+        result = []
+        prefixes = {
+            "gi": "gigabitethernet ",
+            "te": "tengigabitethernet ",
+            "twe": "twentyfivegigabitethernet ",
+            "hu": "hundredgigabitethernet ",
+        }
+        for port in sorted(set(LLDP_PORT.findall(output)), key=str.casefold):
+            lowered = port.lower()
+            if lowered == "oob":
+                result.append("show lldp neighbors oob")
+                continue
+            match = re.match(r"^(twe|gi|te|hu)(.+)$", lowered)
+            if match:
+                result.append(f"show lldp neighbors {prefixes[match.group(1)]}{match.group(2)}")
+        return result
+    if kind == "port_channels":
+        ports = set()
+        for line in output.splitlines():
+            match = PORT_CHANNEL.match(line)
+            if match and not re.search(r"\bNot Present\b", line, re.I):
+                ports.add(match.group(1))
+        return [
+            f"show interfaces {port}"
+            for port in sorted(ports, key=lambda value: int(value[2:]))
+        ]
+    return []
+
+
+def open_cli(site: Site, target: str, timeout: int) -> tuple[subprocess.Popen[bytes], int, str, str]:
+    master_fd, slave_fd = pty.openpty()
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 60, 200, 0, 0))
+    process = subprocess.Popen(
+        interactive_ssh_command(site, target),
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        close_fds=True,
+        start_new_session=True,
+        env={**os.environ, "NO_COLOR": "1", "TERM": "xterm"},
+    )
+    os.close(slave_fd)
+    startup, prompt, timed_out = read_pty(master_fd, process, timeout)
+    if timed_out or not prompt:
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            pass
+        os.close(master_fd)
+        raise RuntimeError(f"CLI prompt was not detected for Teleport target {target}:\n{startup[-1000:]}")
+    return process, master_fd, prompt, startup
+
+
 def collect_device(
     device: Device,
     site: Site,
+    target: str,
     commands_file: Path,
     level: str,
     run_dir: Path,
@@ -164,48 +351,86 @@ def collect_device(
     device_dir = run_dir / safe_name(device.site) / safe_name(device.host)
     device_dir.mkdir(parents=True, exist_ok=True)
     commands = load_commands(commands_file, device.profile, level)
+    session_init = load_session_init(commands_file, device.profile)
     results: list[dict[str, Any]] = []
     eprint(f"[{device.site}] {device.host}: start ({len(commands)} commands)")
 
     transcript = device_dir / "transcript.txt"
     with transcript.open("w", encoding="utf-8") as log:
-        log.write(f"# Site: {device.site}\n# Host: {device.host}\n# Profile: {device.profile}\n")
+        log.write(
+            f"# Site: {device.site}\n# Host: {device.host}\n# Teleport target: {target}\n"
+            f"# Profile: {device.profile}\n"
+        )
         log.write(f"# Started UTC: {dt.datetime.now(dt.timezone.utc).isoformat()}\n\n")
-        for index, item in enumerate(commands, start=1):
-            command = item["command"]
-            section = item["name"]
-            optional = bool(item.get("optional", False))
-            started_utc = dt.datetime.now(dt.timezone.utc).isoformat()
-            code, stdout, stderr, elapsed, timed_out = run_process(
-                ssh_command(site, device.host, command), command_timeout
-            )
-            cli_error = bool(CLI_ERROR.search(stdout) or CLI_ERROR.search(stderr))
-            log.write("=" * 88 + "\n")
-            log.write(f"[{index:02d}] {section}\n$ {command}\n")
-            log.write(f"started_utc={started_utc} exit_code={code} elapsed_sec={elapsed:.2f}\n")
-            log.write("-" * 88 + "\n")
-            log.write(stdout)
-            if stdout and not stdout.endswith("\n"):
-                log.write("\n")
-            if stderr:
-                log.write("--- STDERR ---\n")
-                log.write(stderr)
-                if not stderr.endswith("\n"):
+        process, master_fd, prompt, startup = open_cli(site, target, command_timeout)
+        log.write("# SESSION STARTUP\n" + startup + "\n")
+        try:
+            for init_command in session_init:
+                send_line(master_fd, init_command)
+                output, _, timed_out = read_pty(master_fd, process, command_timeout, prompt)
+                log.write(f"# SESSION INIT: {init_command}\n{output}\n")
+                if timed_out or CLI_ERROR.search(output):
+                    raise RuntimeError(f"Session initialization failed: {init_command}\n{output[-1000:]}")
+
+            for index, item in enumerate(commands, start=1):
+                command = item["command"]
+                section = item["name"]
+                optional = bool(item.get("optional", False))
+                started_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+                started = time.monotonic()
+                send_line(master_fd, command)
+                stdout, _, timed_out = read_pty(master_fd, process, command_timeout, prompt)
+                elapsed = time.monotonic() - started
+                for detail_command in expanded_commands(str(item.get("expand", "")), stdout):
+                    send_line(master_fd, detail_command)
+                    detail_output, _, detail_timeout = read_pty(master_fd, process, command_timeout, prompt)
+                    stdout += f"\n--- DETAIL: {detail_command} ---\n{detail_output}"
+                    timed_out = timed_out or detail_timeout
+                    if detail_timeout:
+                        break
+                if timed_out:
+                    os.write(master_fd, b"\x03")
+                    recovery, _, _ = read_pty(master_fd, process, 10, prompt)
+                    stdout += "\nCOMMAND TIMEOUT\n" + recovery
+                cli_error = bool(CLI_ERROR.search(stdout))
+                code = 124 if timed_out else (1 if cli_error else 0)
+                log.write("=" * 88 + "\n")
+                log.write(f"[{index:02d}] {section}\n$ {command}\n")
+                log.write(f"started_utc={started_utc} exit_code={code} elapsed_sec={elapsed:.2f}\n")
+                log.write("-" * 88 + "\n")
+                log.write(stdout)
+                if stdout and not stdout.endswith("\n"):
                     log.write("\n")
-            log.flush()
-            results.append(
-                {
-                    "name": section,
-                    "command": command,
-                    "exit_code": code,
-                    "elapsed_sec": round(elapsed, 3),
-                    "timed_out": timed_out,
-                    "cli_error": cli_error,
-                    "optional": optional,
-                    "stdout_bytes": len(stdout.encode("utf-8")),
-                    "stderr_bytes": len(stderr.encode("utf-8")),
-                }
-            )
+                log.flush()
+                results.append(
+                    {
+                        "name": section,
+                        "command": command,
+                        "exit_code": code,
+                        "elapsed_sec": round(elapsed, 3),
+                        "timed_out": timed_out,
+                        "cli_error": cli_error,
+                        "optional": optional,
+                        "stdout_bytes": len(stdout.encode("utf-8")),
+                        "stderr_bytes": 0,
+                    }
+                )
+        finally:
+            try:
+                send_line(master_fd, "exit")
+                read_pty(master_fd, process, 5)
+            except (OSError, ProcessLookupError):
+                pass
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
 
     failed = sum(
         1
@@ -220,6 +445,7 @@ def collect_device(
     summary = {
         "site": device.site,
         "host": device.host,
+        "teleport_target": target,
         "profile": device.profile,
         "commands": len(results),
         "failed_commands": failed,
@@ -302,7 +528,7 @@ def write_run_summary(run_dir: Path, summaries: list[dict[str, Any]], args: argp
     with (run_dir / "summary.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(
             handle,
-            fieldnames=["site", "host", "profile", "commands", "failed_commands", "optional_command_errors", "success", "transcript", "sha256"],
+            fieldnames=["site", "host", "teleport_target", "profile", "commands", "failed_commands", "optional_command_errors", "success", "transcript", "sha256"],
         )
         writer.writeheader()
         for item in report["devices"]:
@@ -369,6 +595,17 @@ def main() -> int:
             eprint(f"ERROR: {exc}")
             return 3
 
+    try:
+        targets: dict[str, str] = {}
+        for site_name, site in selected_sites.items():
+            site_devices = [device for device in selected if device.site == site_name]
+            targets.update(discover_targets(site, site_devices))
+        for device in selected:
+            eprint(f"[{device.site}] {device.host}: Teleport target {targets[device.host]}")
+    except RuntimeError as exc:
+        eprint(f"ERROR: {exc}")
+        return 4
+
     timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = args.output.expanduser().resolve() / timestamp
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -378,6 +615,7 @@ def main() -> int:
                 "created_local": dt.datetime.now().astimezone().isoformat(),
                 "sites": sorted(selected_sites),
                 "devices": [device.host for device in selected],
+                "teleport_targets": targets,
                 "level": args.level,
                 "workers": args.workers,
                 "command_timeout": args.command_timeout,
@@ -396,6 +634,7 @@ def main() -> int:
                 collect_device,
                 device,
                 sites[device.site],
+                targets[device.host],
                 args.commands,
                 args.level,
                 run_dir,
@@ -413,6 +652,7 @@ def main() -> int:
                     {
                         "site": device.site,
                         "host": device.host,
+                        "teleport_target": targets.get(device.host, ""),
                         "profile": device.profile,
                         "commands": 0,
                         "failed_commands": 1,
