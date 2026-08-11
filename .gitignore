@@ -8,10 +8,13 @@ venv/
 sites.csv
 devices.csv
 commands.json
+security.json
 *.local
 
 # Collected network evidence may contain configs, IP/MAC addresses and logs.
 network-collection/
+network-collection-archives/
+*.age
 *.log
 transcript.txt
 

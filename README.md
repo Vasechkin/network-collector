@@ -27,10 +27,11 @@ cp commands.json.examole commands.json
 export TELEPORT_PROXY_SITE_A='teleport-site-a.example.net'
 export TELEPORT_PROXY_SITE_B='teleport-site-b.example.net'
 export TELEPORT_USER='your-teleport-user'
-export NETWORK_LOGIN='your-switch-login'
+export NETWORK_LOGIN_SITE_A='site-a-switch-login'
+export NETWORK_LOGIN_SITE_B='site-b-switch-login'
 ```
 
-Пароли, токены и приватные ключи в CSV не добавляются.
+Пароли, токены и приватные ключи в CSV не добавляются. Если площадки разрешают разные SSH-логины, используйте для каждой строки свою переменную окружения, как в `sites.csv.examole`.
 
 Если несколько площадок находятся в одном Teleport proxy, укажите один proxy и заполните столбец `cluster`. Столбец `host` хранит hostname коммутатора и используется в отчётах. Если имя ресурса Teleport отличается, укажите его отдельно в необязательном столбце `teleport_resource`; при пустом значении используется `host`.
 
@@ -68,12 +69,33 @@ python3 collect_network.py collect --level core --site SITE-A --workers 2
 python3 collect_network.py collect --level full --workers 4
 ```
 
-Результаты создаются в `./network-collection/YYYYMMDD-HHMMSS/`:
+Во время сбора результаты создаются в закрытом каталоге `./network-collection/YYYYMMDD-HHMMSS/`:
 
 - `<site>/<host>/transcript.txt` — полный вывод команд;
 - `<site>/<host>/metadata.json` — коды завершения и контрольная сумма;
 - `summary.csv` и `summary.json` — сводка по запуску;
 - `run-config.json` — параметры запуска.
+
+Процесс запускается с `umask 077`; каталоги имеют права `0700`, файлы — `0600`.
+Перед записью маскируются пароли, ключи, токены, SNMP community и заголовки авторизации.
+После сбора каталог упаковывается непосредственно в аутентифицированный зашифрованный архив
+`./network-collection-archives/YYYYMMDD-HHMMSS.tar.gz.age` с использованием публичного ключа.
+Незашифрованный каталог удаляется только после успешной проверки архива. Если архивирование
+завершилось ошибкой, каталог сохраняется с закрытыми правами, а коллектор возвращает код `5`.
+
+Для работы шифрования требуется `age`:
+
+```bash
+brew install age
+```
+
+В локальном `security.json` задаются публичный `archive.recipient` и путь
+`archive.identity_file` к закрытому ключу. Закрытый ключ должен находиться вне
+репозитория и иметь права `0600`. Расшифровка архива:
+
+```bash
+age --decrypt --identity /secure/path/archive-age.key network-collection-archives/RUN.tar.gz.age | tar -xzf -
+```
 
 Сбор продолжается при ошибке отдельной команды или устройства. Необязательные vendor-specific команды помечены в `commands.json` как `optional`: неподдерживаемый вариант будет отражён в метаданных, но не сделает весь сбор неуспешным. Итоговый код возврата `1` означает, что хотя бы на одном устройстве не выполнилась обязательная команда; все доступные результаты при этом сохраняются.
 

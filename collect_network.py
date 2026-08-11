@@ -25,12 +25,23 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import termios
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+
+from secure_output import (
+    SecurityPolicy,
+    encrypt_run_directory,
+    load_security_policy,
+    private_directory,
+    redact_text,
+    secure_text_writer,
+    write_secure_text,
+)
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -347,28 +358,33 @@ def collect_device(
     level: str,
     run_dir: Path,
     command_timeout: int,
+    security: SecurityPolicy,
 ) -> dict[str, Any]:
     device_dir = run_dir / safe_name(device.site) / safe_name(device.host)
-    device_dir.mkdir(parents=True, exist_ok=True)
+    private_directory(device_dir, exist_ok=True)
     commands = load_commands(commands_file, device.profile, level)
     session_init = load_session_init(commands_file, device.profile)
     results: list[dict[str, Any]] = []
     eprint(f"[{device.site}] {device.host}: start ({len(commands)} commands)")
 
     transcript = device_dir / "transcript.txt"
-    with transcript.open("w", encoding="utf-8") as log:
+    with secure_text_writer(transcript) as log:
         log.write(
             f"# Site: {device.site}\n# Host: {device.host}\n# Teleport target: {target}\n"
             f"# Profile: {device.profile}\n"
         )
         log.write(f"# Started UTC: {dt.datetime.now(dt.timezone.utc).isoformat()}\n\n")
         process, master_fd, prompt, startup = open_cli(site, target, command_timeout)
-        log.write("# SESSION STARTUP\n" + startup + "\n")
+        log.write("# SESSION STARTUP\n" + redact_text(startup, security.redact_secrets) + "\n")
         try:
             for init_command in session_init:
                 send_line(master_fd, init_command)
                 output, _, timed_out = read_pty(master_fd, process, command_timeout, prompt)
-                log.write(f"# SESSION INIT: {init_command}\n{output}\n")
+                log.write(
+                    f"# SESSION INIT: {init_command}\n"
+                    + redact_text(output, security.redact_secrets)
+                    + "\n"
+                )
                 if timed_out or CLI_ERROR.search(output):
                     raise RuntimeError(f"Session initialization failed: {init_command}\n{output[-1000:]}")
 
@@ -398,7 +414,8 @@ def collect_device(
                 log.write(f"[{index:02d}] {section}\n$ {command}\n")
                 log.write(f"started_utc={started_utc} exit_code={code} elapsed_sec={elapsed:.2f}\n")
                 log.write("-" * 88 + "\n")
-                log.write(stdout)
+                protected_stdout = redact_text(stdout, security.redact_secrets)
+                log.write(protected_stdout)
                 if stdout and not stdout.endswith("\n"):
                     log.write("\n")
                 log.flush()
@@ -455,8 +472,10 @@ def collect_device(
         "sha256": hashlib.sha256(transcript.read_bytes()).hexdigest(),
         "results": results,
     }
-    (device_dir / "metadata.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    write_secure_text(
+        device_dir / "metadata.json",
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+        redact=security.redact_secrets,
     )
     eprint(
         f"[{device.site}] {device.host}: done, required errors={failed}, "
@@ -505,7 +524,12 @@ def check_sessions(sites: dict[str, Site]) -> None:
             raise RuntimeError(f"Unexpected tsh status output for {site.name}: {stdout[:300]}")
 
 
-def write_run_summary(run_dir: Path, summaries: list[dict[str, Any]], args: argparse.Namespace) -> None:
+def write_run_summary(
+    run_dir: Path,
+    summaries: list[dict[str, Any]],
+    args: argparse.Namespace,
+    security: SecurityPolicy,
+) -> None:
     totals = {
         "devices": len(summaries),
         "devices_with_command_errors": sum(1 for item in summaries if item["failed_commands"]),
@@ -522,10 +546,12 @@ def write_run_summary(run_dir: Path, summaries: list[dict[str, Any]], args: argp
         "totals": totals,
         "devices": sorted(summaries, key=lambda x: (x["site"], x["host"])),
     }
-    (run_dir / "summary.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    write_secure_text(
+        run_dir / "summary.json",
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        redact=security.redact_secrets,
     )
-    with (run_dir / "summary.csv").open("w", newline="", encoding="utf-8") as handle:
+    with secure_text_writer(run_dir / "summary.csv") as handle:
         writer = csv.DictWriter(
             handle,
             fieldnames=["site", "host", "teleport_target", "profile", "commands", "failed_commands", "optional_command_errors", "success", "transcript", "sha256"],
@@ -541,6 +567,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sites", type=Path, default=SCRIPT_DIR / "sites.csv")
     parser.add_argument("--devices", type=Path, default=SCRIPT_DIR / "devices.csv")
     parser.add_argument("--commands", type=Path, default=SCRIPT_DIR / "commands.json")
+    parser.add_argument("--security", type=Path, default=SCRIPT_DIR / "security.json")
     parser.add_argument("--output", type=Path, default=Path.cwd() / "network-collection")
     parser.add_argument("--level", choices=["core", "full"], default="full")
     parser.add_argument("--workers", type=int, default=4)
@@ -552,6 +579,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    os.umask(0o077)
     args = build_parser().parse_args()
     if not shutil.which("tsh"):
         eprint("ERROR: tsh was not found in PATH")
@@ -559,6 +587,7 @@ def main() -> int:
     try:
         sites = load_sites(args.sites)
         devices = load_devices(args.devices)
+        security = load_security_policy(args.security)
         validate(sites, devices, args.commands)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         eprint(f"ERROR: {exc}")
@@ -567,7 +596,8 @@ def main() -> int:
                 "Create private runtime files from the sanitized examples:\n"
                 "  cp sites.csv.examole sites.csv\n"
                 "  cp devices.csv.examole devices.csv\n"
-                "  cp commands.json.examole commands.json"
+                "  cp commands.json.examole commands.json\n"
+                "  cp security.json.examole security.json"
             )
         return 2
 
@@ -606,10 +636,12 @@ def main() -> int:
         eprint(f"ERROR: {exc}")
         return 4
 
-    timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     run_dir = args.output.expanduser().resolve() / timestamp
-    run_dir.mkdir(parents=True, exist_ok=False)
-    (run_dir / "run-config.json").write_text(
+    private_directory(args.output.expanduser().resolve(), exist_ok=True)
+    private_directory(run_dir, exist_ok=False)
+    write_secure_text(
+        run_dir / "run-config.json",
         json.dumps(
             {
                 "created_local": dt.datetime.now().astimezone().isoformat(),
@@ -624,7 +656,7 @@ def main() -> int:
             indent=2,
         )
         + "\n",
-        encoding="utf-8",
+        redact=security.redact_secrets,
     )
 
     summaries: list[dict[str, Any]] = []
@@ -639,6 +671,7 @@ def main() -> int:
                 args.level,
                 run_dir,
                 args.command_timeout,
+                security,
             ): device
             for device in selected
         }
@@ -663,9 +696,14 @@ def main() -> int:
                         "fatal_error": str(exc),
                     }
                 )
-    write_run_summary(run_dir, summaries, args)
+    write_run_summary(run_dir, summaries, args, security)
     failures = sum(1 for item in summaries if not item["success"])
-    print(run_dir)
+    try:
+        result_path = encrypt_run_directory(run_dir, security)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        eprint(f"ERROR: results remain protected but unarchived in {run_dir}: {exc}")
+        return 5
+    print(result_path)
     print(f"Devices: {len(summaries)}, devices with errors: {failures}")
     return 1 if failures else 0
 
