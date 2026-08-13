@@ -22,6 +22,7 @@ import pty
 import re
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -76,6 +77,59 @@ class Device:
     profile: str
     enabled: bool
     teleport_resource: str = ""
+
+@dataclass(frozen=True)
+class PtyReadResult:
+    output: str
+    prompt: Optional[str]
+    timed_out: bool
+    process_exited: bool
+    returncode: Optional[int]
+
+
+class CollectorError(RuntimeError):
+    """Expected collection failure with a stable machine-readable category."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str,
+        output: str = "",
+        returncode: Optional[int] = None,
+        retryable: bool = False,
+        attempts: int = 1,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.output = output
+        self.returncode = returncode
+        self.retryable = retryable
+        self.attempts = attempts
+
+
+class DiscoveryError(CollectorError):
+    pass
+
+
+class ConnectionError(CollectorError):
+    pass
+
+
+TRANSIENT_CONNECTION_MARKERS = (
+    "connection refused",
+    "connection reset",
+    "connection timed out",
+    "connection timeout",
+    "i/o timeout",
+    "temporary failure",
+    "temporarily unavailable",
+    "no route to host",
+    "network is unreachable",
+    "proxy is not available",
+    "node is offline",
+    "node is not available",
+)
 
 
 def eprint(message: str) -> None:
@@ -185,6 +239,30 @@ def run_process(args: list[str], timeout: int) -> tuple[int, str, str, float, bo
         stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         return 124, stdout, stderr + "\nCOMMAND TIMEOUT\n", time.monotonic() - started, True
 
+def classify_connection_failure(
+    output: str,
+    *,
+    returncode: Optional[int],
+    timed_out: bool,
+) -> tuple[str, bool]:
+    """Classify only connection-stage failures; keep raw output for protected logs."""
+    normalized = output.casefold()
+    if timed_out:
+        return "connect_timeout", True
+    if any(marker in normalized for marker in TRANSIENT_CONNECTION_MARKERS):
+        return "transport_unavailable", True
+    if any(marker in normalized for marker in ("access denied", "permission denied", "not allowed")):
+        return "teleport_access_denied", False
+    if any(marker in normalized for marker in ("session has expired", "please login", "not logged in")):
+        return "teleport_session_expired", False
+    if any(marker in normalized for marker in ("certificate", "x509", "tls", "unknown authority")):
+        return "tls_validation_failed", False
+    if any(marker in normalized for marker in ("authentication failed", "login incorrect", "invalid credentials")):
+        return "device_auth_failed", False
+    if returncode is not None:
+        return "ssh_exited_before_prompt", returncode == 255
+    return "cli_prompt_not_detected", False
+
 
 def clean_terminal(text: str) -> str:
     return ANSI_ESCAPE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
@@ -221,20 +299,36 @@ def node_identity(node: dict[str, Any]) -> tuple[str, set[str]]:
     return target, candidates
 
 
-def discover_targets(site: Site, devices: list[Device]) -> dict[str, str]:
+def discover_targets(site: Site, devices: list[Device]) -> tuple[dict[str, str], dict[str, DiscoveryError]]:
     args = tsh_prefix(site) + ["ls", "--format=json"]
     if site.cluster:
         args.append(f"--cluster={site.cluster}")
     code, stdout, stderr, _, _ = run_process(args, 30)
     if code != 0:
-        raise RuntimeError(f"Unable to list Teleport nodes for {site.name}: {stderr or stdout}")
+        output = stderr or stdout
+        kind, retryable = classify_connection_failure(output, returncode=code, timed_out=code == 124)
+        error = DiscoveryError(
+            f"Unable to list Teleport nodes for {site.name}: {output.strip()}",
+            kind=kind,
+            output=output,
+            returncode=code,
+            retryable=retryable,
+        )
+        return {}, {device.host: error for device in devices}
     try:
         nodes = node_resources(json.loads(stdout))
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Invalid tsh ls JSON for {site.name}: {exc}") from exc
+        error = DiscoveryError(
+            f"Invalid tsh ls JSON for {site.name}: {exc}",
+            kind="invalid_discovery_response",
+            output=stdout,
+            returncode=code,
+        )
+        return {}, {device.host: error for device in devices}
 
     indexed = [(node_identity(node), node) for node in nodes]
     resolved: dict[str, str] = {}
+    errors: dict[str, DiscoveryError] = {}
     for device in devices:
         resource_name = device.teleport_resource or device.host
         wanted = resource_name.casefold()
@@ -243,16 +337,18 @@ def discover_targets(site: Site, devices: list[Device]) -> dict[str, str]:
         if len(unique) == 1:
             resolved[device.host] = unique[0]
         elif len(unique) > 1:
-            raise RuntimeError(
+            errors[device.host] = DiscoveryError(
                 f"Multiple Teleport resources match {device.host} "
-                f"(lookup: {resource_name}): {', '.join(unique)}"
+                f"(lookup: {resource_name}): {', '.join(unique)}",
+                kind="ambiguous_teleport_resource",
             )
         else:
-            raise RuntimeError(
+            errors[device.host] = DiscoveryError(
                 f"No Teleport resource matches {device.host} "
-                f"(lookup: {resource_name}) on {site.proxy}"
+                f"(lookup: {resource_name}) on {site.proxy}",
+                kind="teleport_resource_not_found",
             )
-    return resolved
+    return resolved, errors
 
 
 def read_pty(
@@ -260,7 +356,7 @@ def read_pty(
     process: subprocess.Popen[bytes],
     timeout: int,
     prompt: Optional[str] = None,
-) -> tuple[str, Optional[str], bool]:
+) -> PtyReadResult:
     deadline = time.monotonic() + timeout
     chunks: list[bytes] = []
     found_prompt: Optional[str] = None
@@ -279,16 +375,22 @@ def read_pty(
             text = clean_terminal(b"".join(chunks).decode(errors="replace"))
             if prompt:
                 if re.search(re.escape(prompt) + r"\s*$", text):
-                    return text, prompt, False
+                    return PtyReadResult(text, prompt, False, False, None)
             else:
                 match = PROMPT.search(text)
                 if match:
                     found_prompt = match.group(1).strip()
-                    return text, found_prompt, False
+                    return PtyReadResult(text, found_prompt, False, False, None)
         elif process.poll() is not None:
             break
     text = clean_terminal(b"".join(chunks).decode(errors="replace"))
-    return text, found_prompt, True
+    return PtyReadResult(
+        text,
+        found_prompt,
+        time.monotonic() >= deadline,
+        process.poll() is not None,
+        process.poll(),
+    )
 
 
 def send_line(master_fd: int, value: str) -> None:
@@ -326,28 +428,86 @@ def expanded_commands(kind: str, output: str) -> list[str]:
     return []
 
 
+def close_cli(process: subprocess.Popen[bytes], master_fd: Optional[int]) -> Optional[int]:
+    """Close the PTY and the complete tsh process group without leaving children behind."""
+    if master_fd is not None:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            process.wait(timeout=5)
+    return process.poll()
+
+
 def open_cli(site: Site, target: str, timeout: int) -> tuple[subprocess.Popen[bytes], int, str, str]:
     master_fd, slave_fd = pty.openpty()
     fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 60, 200, 0, 0))
-    process = subprocess.Popen(
-        interactive_ssh_command(site, target),
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        close_fds=True,
-        start_new_session=True,
-        env={**os.environ, "NO_COLOR": "1", "TERM": "xterm"},
-    )
-    os.close(slave_fd)
-    startup, prompt, timed_out = read_pty(master_fd, process, timeout)
-    if timed_out or not prompt:
-        try:
-            process.terminate()
-        except ProcessLookupError:
-            pass
+    try:
+        process = subprocess.Popen(
+            interactive_ssh_command(site, target),
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+            start_new_session=True,
+            env={**os.environ, "NO_COLOR": "1", "TERM": "xterm"},
+        )
+    except OSError as exc:
         os.close(master_fd)
-        raise RuntimeError(f"CLI prompt was not detected for Teleport target {target}:\n{startup[-1000:]}")
-    return process, master_fd, prompt, startup
+        os.close(slave_fd)
+        raise ConnectionError(
+            f"Unable to start tsh SSH for {target}: {exc}",
+            kind="ssh_process_start_failed",
+            output=str(exc),
+            retryable=exc.errno in {errno.EAGAIN, errno.ENETUNREACH, errno.ETIMEDOUT},
+        ) from exc
+    os.close(slave_fd)
+    startup = read_pty(master_fd, process, timeout)
+    if startup.timed_out or startup.process_exited or not startup.prompt:
+        returncode = close_cli(process, master_fd)
+        kind, retryable = classify_connection_failure(
+            startup.output,
+            returncode=returncode if returncode is not None else startup.returncode,
+            timed_out=startup.timed_out,
+        )
+        raise ConnectionError(
+            f"Connection failed for Teleport target {target} ({kind})",
+            kind=kind,
+            output=startup.output,
+            returncode=returncode,
+            retryable=retryable,
+        )
+    return process, master_fd, startup.prompt, startup.output
+
+def open_cli_with_retries(
+    site: Site,
+    target: str,
+    timeout: int,
+    retries: int,
+    backoff: float,
+) -> tuple[subprocess.Popen[bytes], int, str, str, int]:
+    for attempt in range(1, retries + 2):
+        try:
+            process, master_fd, prompt, startup = open_cli(site, target, timeout)
+            return process, master_fd, prompt, startup, attempt
+        except ConnectionError as exc:
+            exc.attempts = attempt
+            if not exc.retryable or attempt > retries:
+                raise
+            time.sleep(backoff * (2 ** (attempt - 1)))
+    raise AssertionError("unreachable")
 
 
 def collect_device(
@@ -359,6 +519,10 @@ def collect_device(
     run_dir: Path,
     command_timeout: int,
     security: SecurityPolicy,
+    connect_timeout: int,
+    connect_retries: int,
+    retry_backoff: float,
+    recovery_timeout: int,
 ) -> dict[str, Any]:
     device_dir = run_dir / safe_name(device.site) / safe_name(device.host)
     private_directory(device_dir, exist_ok=True)
@@ -374,12 +538,32 @@ def collect_device(
             f"# Profile: {device.profile}\n"
         )
         log.write(f"# Started UTC: {dt.datetime.now(dt.timezone.utc).isoformat()}\n\n")
-        process, master_fd, prompt, startup = open_cli(site, target, command_timeout)
+        try:
+            process, master_fd, prompt, startup, attempts = open_cli_with_retries(
+                site, target, connect_timeout, connect_retries, retry_backoff
+            )
+        except ConnectionError as exc:
+            log.write(
+                "# CONNECTION FAILED\n"
+                f"kind={exc.kind} attempts={exc.attempts} returncode={exc.returncode}\n"
+                + redact_text(exc.output, security.redact_secrets)
+                + "\n"
+            )
+            raise
         log.write("# SESSION STARTUP\n" + redact_text(startup, security.redact_secrets) + "\n")
         try:
             for init_command in session_init:
                 send_line(master_fd, init_command)
-                output, _, timed_out = read_pty(master_fd, process, command_timeout, prompt)
+                init_result = read_pty(master_fd, process, command_timeout, prompt)
+                output, timed_out = init_result.output, init_result.timed_out
+                if init_result.process_exited:
+                    raise ConnectionError(
+                        f"Connection lost during session initialization ({init_command})",
+                        kind="connection_lost",
+                        output=output,
+                        returncode=init_result.returncode,
+                        retryable=True,
+                    )
                 log.write(
                     f"# SESSION INIT: {init_command}\n"
                     + redact_text(output, security.redact_secrets)
@@ -395,19 +579,29 @@ def collect_device(
                 started_utc = dt.datetime.now(dt.timezone.utc).isoformat()
                 started = time.monotonic()
                 send_line(master_fd, command)
-                stdout, _, timed_out = read_pty(master_fd, process, command_timeout, prompt)
+                command_result = read_pty(master_fd, process, command_timeout, prompt)
+                stdout, timed_out = command_result.output, command_result.timed_out
+                if command_result.process_exited:
+                    raise ConnectionError(
+                        f"Connection lost while running {command}",
+                        kind="connection_lost",
+                        output=stdout,
+                        returncode=command_result.returncode,
+                        retryable=True,
+                    )
                 elapsed = time.monotonic() - started
                 for detail_command in expanded_commands(str(item.get("expand", "")), stdout):
                     send_line(master_fd, detail_command)
-                    detail_output, _, detail_timeout = read_pty(master_fd, process, command_timeout, prompt)
+                    detail_result = read_pty(master_fd, process, command_timeout, prompt)
+                    detail_output, detail_timeout = detail_result.output, detail_result.timed_out
                     stdout += f"\n--- DETAIL: {detail_command} ---\n{detail_output}"
                     timed_out = timed_out or detail_timeout
                     if detail_timeout:
                         break
                 if timed_out:
                     os.write(master_fd, b"\x03")
-                    recovery, _, _ = read_pty(master_fd, process, 10, prompt)
-                    stdout += "\nCOMMAND TIMEOUT\n" + recovery
+                    recovery = read_pty(master_fd, process, recovery_timeout, prompt)
+                    stdout += "\nCOMMAND TIMEOUT\n" + recovery.output
                 cli_error = bool(CLI_ERROR.search(stdout))
                 code = 124 if timed_out else (1 if cli_error else 0)
                 log.write("=" * 88 + "\n")
@@ -435,19 +629,10 @@ def collect_device(
         finally:
             try:
                 send_line(master_fd, "exit")
-                read_pty(master_fd, process, 5)
+                read_pty(master_fd, process, recovery_timeout)
             except (OSError, ProcessLookupError):
                 pass
-            try:
-                os.close(master_fd)
-            except OSError:
-                pass
-            if process.poll() is None:
-                process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
+            close_cli(process, master_fd)
 
     failed = sum(
         1
@@ -470,6 +655,7 @@ def collect_device(
         "success": failed == 0,
         "transcript": str(transcript.relative_to(run_dir)),
         "sha256": hashlib.sha256(transcript.read_bytes()).hexdigest(),
+        "connection_attempts": attempts,
         "results": results,
     }
     write_secure_text(
@@ -554,11 +740,11 @@ def write_run_summary(
     with secure_text_writer(run_dir / "summary.csv") as handle:
         writer = csv.DictWriter(
             handle,
-            fieldnames=["site", "host", "teleport_target", "profile", "commands", "failed_commands", "optional_command_errors", "success", "transcript", "sha256"],
+            fieldnames=["site", "host", "teleport_target", "profile", "commands", "failed_commands", "optional_command_errors", "success", "transcript", "sha256", "error_kind", "returncode", "connection_attempts"],
         )
         writer.writeheader()
         for item in report["devices"]:
-            writer.writerow({key: item[key] for key in writer.fieldnames})
+            writer.writerow({key: item.get(key, "") for key in writer.fieldnames})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -572,6 +758,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--level", choices=["core", "full"], default="full")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--command-timeout", type=int, default=90)
+    parser.add_argument("--connect-timeout", type=int, default=30)
+    parser.add_argument("--recovery-timeout", type=int, default=10)
+    parser.add_argument("--connect-retries", type=int, default=2)
+    parser.add_argument("--retry-backoff", type=float, default=1.0)
     parser.add_argument("--site", action="append", help="Collect only named site; repeatable")
     parser.add_argument("--host", action="append", help="Collect only named host; repeatable")
     parser.add_argument("--skip-session-check", action="store_true")
@@ -625,16 +815,18 @@ def main() -> int:
             eprint(f"ERROR: {exc}")
             return 3
 
-    try:
-        targets: dict[str, str] = {}
-        for site_name, site in selected_sites.items():
-            site_devices = [device for device in selected if device.site == site_name]
-            targets.update(discover_targets(site, site_devices))
-        for device in selected:
+    targets: dict[str, str] = {}
+    discovery_errors: dict[str, DiscoveryError] = {}
+    for site_name, site in selected_sites.items():
+        site_devices = [device for device in selected if device.site == site_name]
+        site_targets, site_errors = discover_targets(site, site_devices)
+        targets.update(site_targets)
+        discovery_errors.update(site_errors)
+    for device in selected:
+        if device.host in targets:
             eprint(f"[{device.site}] {device.host}: Teleport target {targets[device.host]}")
-    except RuntimeError as exc:
-        eprint(f"ERROR: {exc}")
-        return 4
+        else:
+            eprint(f"[{device.site}] {device.host}: discovery failed ({discovery_errors[device.host].kind})")
 
     timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     run_dir = args.output.expanduser().resolve() / timestamp
@@ -651,6 +843,10 @@ def main() -> int:
                 "level": args.level,
                 "workers": args.workers,
                 "command_timeout": args.command_timeout,
+                "connect_timeout": args.connect_timeout,
+                "recovery_timeout": args.recovery_timeout,
+                "connect_retries": args.connect_retries,
+                "retry_backoff": args.retry_backoff,
             },
             ensure_ascii=False,
             indent=2,
@@ -660,6 +856,27 @@ def main() -> int:
     )
 
     summaries: list[dict[str, Any]] = []
+    for device in selected:
+        error = discovery_errors.get(device.host)
+        if error is None:
+            continue
+        summaries.append(
+            {
+                "site": device.site,
+                "host": device.host,
+                "teleport_target": "",
+                "profile": device.profile,
+                "commands": 0,
+                "failed_commands": 1,
+                "optional_command_errors": 0,
+                "success": False,
+                "transcript": "",
+                "sha256": "",
+                "fatal_error": str(error),
+                "error_kind": error.kind,
+                "returncode": error.returncode,
+            }
+        )
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futures = {
             pool.submit(
@@ -672,8 +889,13 @@ def main() -> int:
                 run_dir,
                 args.command_timeout,
                 security,
+                args.connect_timeout,
+                args.connect_retries,
+                args.retry_backoff,
+                args.recovery_timeout,
             ): device
             for device in selected
+            if device.host in targets
         }
         for future in concurrent.futures.as_completed(futures):
             device = futures[future]
@@ -694,6 +916,9 @@ def main() -> int:
                         "transcript": "",
                         "sha256": "",
                         "fatal_error": str(exc),
+                        "error_kind": exc.kind if isinstance(exc, CollectorError) else "unexpected_error",
+                        "returncode": exc.returncode if isinstance(exc, CollectorError) else None,
+                        "attempts": exc.attempts if isinstance(exc, CollectorError) else 1,
                     }
                 )
     write_run_summary(run_dir, summaries, args, security)
