@@ -1,9 +1,0 @@
-{
-  "redact_secrets": true,
-  "archive": {
-    "enabled": true,
-    "delete_plaintext_after_success": true,
-    "recipient": "age1replace_with_public_recipient",
-    "identity_file": "/secure/path/outside/repository/archive-age.key"
-  }
-}
