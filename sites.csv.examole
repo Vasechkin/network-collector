@@ -1,0 +1,3 @@
+site,proxy,teleport_user,device_login,cluster,insecure
+SITE-A,$TELEPORT_PROXY_SITE_A,$TELEPORT_USER,$NETWORK_LOGIN_SITE_A,,false
+SITE-B,$TELEPORT_PROXY_SITE_B,$TELEPORT_USER,$NETWORK_LOGIN_SITE_B,,false

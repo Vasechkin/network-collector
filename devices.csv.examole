@@ -1,0 +1,5 @@
+site,host,profile,enabled,teleport_resource
+SITE-A,core-switch-01.example.net,eltex_mes,true,
+SITE-A,core-switch-02.example.net,eltex_mes,true,core-switch-02-teleport
+SITE-A,access-switch-01.example.net,eltex_mes,true,
+SITE-B,edge-switch-01.example.net,eltex_mes,true,

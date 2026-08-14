@@ -1,0 +1,33 @@
+{
+  "session_init": {
+    "eltex_mes": ["terminal datadump"]
+  },
+  "common": [
+    {"name": "version", "command": "show version", "level": "core"},
+    {"name": "clock", "command": "show clock", "level": "core"},
+    {"name": "running_config", "command": "show running-config", "level": "full"}
+  ],
+  "profiles": {
+    "eltex_mes": [
+      {"name": "lldp_neighbors", "command": "show lldp neighbors", "level": "core", "expand": "lldp_interfaces"},
+      {"name": "lldp_statistics", "command": "show lldp statistics", "level": "full", "optional": true},
+      {"name": "interfaces_status", "command": "show interfaces status", "level": "core", "expand": "port_channels"},
+      {"name": "interfaces_description", "command": "show interfaces description", "level": "core"},
+      {"name": "interfaces_counters", "command": "show interfaces counters", "level": "core"},
+      {"name": "interfaces_utilization", "command": "show interfaces utilization", "level": "full", "optional": true},
+      {"name": "vpc", "command": "show vpc", "level": "core", "optional": true},
+      {"name": "vpc_role", "command": "show vpc role", "level": "core", "optional": true},
+      {"name": "vpc_peer_detection", "command": "show vpc peer-detection", "level": "core", "optional": true},
+      {"name": "errdisable_interfaces", "command": "show errdisable interfaces", "level": "full", "optional": true},
+      {"name": "stack", "command": "show stack", "level": "core", "optional": true},
+      {"name": "stack_links", "command": "show stack links details", "level": "full", "optional": true},
+      {"name": "spanning_tree_active", "command": "show spanning-tree active", "level": "core"},
+      {"name": "vlan", "command": "show vlan", "level": "core"},
+      {"name": "ip_interface", "command": "show ip interface", "level": "core"},
+      {"name": "ip_route", "command": "show ip route", "level": "core", "optional": true},
+      {"name": "arp", "command": "show arp", "level": "full", "optional": true},
+      {"name": "mac_address_table", "command": "show mac address-table", "level": "full"},
+      {"name": "inventory", "command": "show inventory", "level": "full", "optional": true}
+    ]
+  }
+}
