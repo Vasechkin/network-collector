@@ -11,7 +11,7 @@
 
 ## Настройка
 
-В репозитории находятся только обезличенные примеры, имена которых заканчиваются на `.examole`. Создайте из них локальные рабочие файлы:
+Создайте локальные рабочие файлы из обезличенных примеров с окончанием `.examole`:
 
 ```bash
 cp sites.csv.examole sites.csv
@@ -19,7 +19,7 @@ cp devices.csv.examole devices.csv
 cp commands.json.examole commands.json
 ```
 
-Файлы `sites.csv`, `devices.csv` и `commands.json` исключены из Git. Заполните их настоящими данными только в локальной рабочей копии.
+Заполните локальные `sites.csv`, `devices.csv` и `commands.json` данными инфраструктуры.
 
 Адреса и логины можно передавать через переменные окружения, чтобы не хранить их даже в локальном `sites.csv`:
 
@@ -90,8 +90,8 @@ brew install age
 ```
 
 В локальном `security.json` задаются публичный `archive.recipient` и путь
-`archive.identity_file` к закрытому ключу. Закрытый ключ должен находиться вне
-репозитория и иметь права `0600`. Расшифровка архива:
+`archive.identity_file` к закрытому ключу. Закрытый ключ должен иметь права
+`0600`. Расшифровка архива:
 
 ```bash
 age --decrypt --identity /secure/path/archive-age.key network-collection-archives/RUN.tar.gz.age | tar -xzf -
