@@ -28,7 +28,8 @@ ASSIGNMENT_SECRET = re.compile(
     r"(?im)^(\s*(?:export\s+)?(?:[A-Z0-9_.-]*(?:PASSWORD|PASSWD|SECRET|TOKEN|COMMUNITY|API[_-]?KEY|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET)[A-Z0-9_.-]*)\s*[=:]\s*)(.*)$"
 )
 CLI_SECRET = re.compile(
-    r"(?im)^(\s*(?:enable\s+(?:password|secret)|username\s+\S+\s+(?:password|secret)(?:\s+\d+)?|"
+    r"(?im)^(\s*(?:encrypted\s+)?(?:enable\s+(?:password|secret)|"
+    r"username\s+\S+\s+(?:password|secret)(?:\s+\d+)?|"
     r"snmp-server\s+community|radius-server(?:\s+host\s+\S+)?\s+(?:key|secret)|"
     r"tacacs(?:-server)?(?:\s+host\s+\S+)?\s+(?:key|secret))\s+)(.*)$"
 )
