@@ -36,6 +36,16 @@ class ConnectionFailureClassificationTests(unittest.TestCase):
             ("transport_unavailable", True),
         )
 
+    def test_missing_tsh_key_is_not_misclassified_as_tls_failure(self) -> None:
+        self.assertEqual(
+            collector.classify_connection_failure(
+                "failed to fetch TLS key for $TELEPORT_USER: no credentials; key is empty",
+                returncode=1,
+                timed_out=False,
+            ),
+            ("teleport_credentials_missing", False),
+        )
+
 
 class DiscoveryTests(unittest.TestCase):
     def setUp(self) -> None:

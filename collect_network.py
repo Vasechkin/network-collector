@@ -255,6 +255,8 @@ def classify_connection_failure(
         return "teleport_access_denied", False
     if any(marker in normalized for marker in ("session has expired", "please login", "not logged in")):
         return "teleport_session_expired", False
+    if any(marker in normalized for marker in ("no credentials", "key is empty", "failed to fetch tls key")):
+        return "teleport_credentials_missing", False
     if any(marker in normalized for marker in ("certificate", "x509", "tls", "unknown authority")):
         return "tls_validation_failed", False
     if any(marker in normalized for marker in ("authentication failed", "login incorrect", "invalid credentials")):
@@ -679,7 +681,8 @@ def validate(sites: dict[str, Site], devices: list[Device], profiles_file: Path)
         if device.profile not in profiles:
             problems.append(f"Device {device.host}: unknown profile {device.profile!r}")
     for site in sites.values():
-        for field_name, value in (("proxy", site.proxy), ("device_login", site.device_login)):
+        for field_name, value in (("proxy", site.proxy), ("teleport_user", site.teleport_user),
+                                  ("device_login", site.device_login)):
             if not value or PLACEHOLDER.search(value):
                 problems.append(f"Site {site.name}: fill {field_name} in sites.csv or export its environment variable")
     if problems:
