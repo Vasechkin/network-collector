@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Private, redacted and encrypted collector output handling."""
+"""Защищённое сохранение, редактирование и шифрование данных коллектора."""
 
 from __future__ import annotations
 

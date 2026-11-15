@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Read-only network inventory collector over Teleport (tsh).
+"""Сборщик сведений о сети через Teleport (tsh) без изменения конфигурации.
 
-The script resolves visible device hostnames to Teleport resource UUIDs, opens
-one interactive PTY session per device, runs show commands, and stores raw
-evidence. It uses only the Python standard library and never enters config mode.
+Скрипт сопоставляет имена устройств с UUID ресурсов Teleport, открывает по одной
+PTY-сессии на устройство, выполняет команды show и сохраняет исходные данные.
+Используется стандартная библиотека Python; режим конфигурации не включается.
 """
 
 from __future__ import annotations
@@ -88,7 +88,7 @@ class PtyReadResult:
 
 
 class CollectorError(RuntimeError):
-    """Expected collection failure with a stable machine-readable category."""
+    """Ожидаемая ошибка сбора с постоянной категорией для машинной обработки."""
 
     def __init__(
         self,
@@ -245,7 +245,7 @@ def classify_connection_failure(
     returncode: Optional[int],
     timed_out: bool,
 ) -> tuple[str, bool]:
-    """Classify only connection-stage failures; keep raw output for protected logs."""
+    """Классифицировать только ошибки подключения; исходный вывод сохранять в закрытом журнале."""
     normalized = output.casefold()
     if timed_out:
         return "connect_timeout", True
@@ -431,7 +431,7 @@ def expanded_commands(kind: str, output: str) -> list[str]:
 
 
 def close_cli(process: subprocess.Popen[bytes], master_fd: Optional[int]) -> Optional[int]:
-    """Close the PTY and the complete tsh process group without leaving children behind."""
+    """Закрыть PTY и всю группу процессов tsh без оставшихся дочерних процессов."""
     if master_fd is not None:
         try:
             os.close(master_fd)
