@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail when tracked files look like real network configuration or evidence."""
+"""Отклонить отслеживаемые файлы, похожие на рабочую сетевую конфигурацию или собранные данные."""
 
 from __future__ import annotations
 
